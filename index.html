@@ -1,0 +1,1168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Wrong Pile - a card-sorting test, broken on purpose</title>
+<style>
+html,body{margin:0;height:100%;background:#0d0e12;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none}
+canvas{display:block;position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);outline:none;cursor:default}
+#rot{position:fixed;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;gap:18px;background:#0d0e12;color:#f2e9d0;font:bold 22px "Segoe UI","Helvetica Neue",Arial,sans-serif;text-align:center;z-index:5}
+#rot .ph{width:74px;height:120px;border:5px solid #f2e9d0;border-radius:14px;position:relative;animation:rt 2.4s ease-in-out infinite}
+#rot .cd{position:absolute;left:50%;top:50%;width:34px;height:48px;margin:-24px 0 0 -17px;background:#f7f1e1;border-radius:5px;box-shadow:inset 0 0 0 2px #cdbf9c}
+#rot .cd:after{content:"";position:absolute;left:9px;top:16px;width:16px;height:16px;border-radius:50%;background:#e5484d}
+#rot small{font-weight:normal;font-size:15px;color:#aab0bd;max-width:280px;line-height:1.4}
+#rot button{margin-top:6px;font:bold 15px "Segoe UI",Arial,sans-serif;color:#fff;background:#2c303b;border:0;border-radius:10px;padding:12px 22px}
+@keyframes rt{0%,20%{transform:rotate(0)}50%,80%{transform:rotate(-90deg)}100%{transform:rotate(0)}}
+</style>
+</head>
+<body>
+<canvas id="c" width="1280" height="720" tabindex="0"></canvas>
+<div id="rot"><div class="ph"><div class="cd"></div></div><div>Rotate your phone</div><small>Wrong Pile is played sideways: the piles and your lab report need the width.</small><button id="rotgo" type="button">Play in portrait anyway</button></div>
+<script>
+'use strict';
+/* =====================================================================
+   JAM CONFIG - set this to the principle you drew on the jam site.
+   One of: clearGoals | feedback | control | challenge | consistency | discoverability
+   (A URL parameter ?p=feedback also overrides it, for testing.)
+   ===================================================================== */
+const ASSIGNED = 'consistency';
+/* ===================================================================== */
+
+const W = 1280, H = 720;
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const QS = new URLSearchParams(location.search);
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const s = Math.min(innerWidth / W, innerHeight / H);
+  cv.style.width = (W * s) + 'px'; cv.style.height = (H * s) + 'px';
+  cv.width = Math.round(W * s * dpr); cv.height = Math.round(H * s * dpr);
+  // portrait phone: the 16:9 table letterboxes to unreadable text, so ask for landscape
+  ROT.style.display = (!rotSkip && innerHeight > innerWidth * 1.05 && innerWidth < 900) ? 'flex' : 'none';
+}
+const ROT = document.getElementById('rot');
+let rotSkip = false;
+document.getElementById('rotgo').addEventListener('click', () => { rotSkip = true; resize(); cv.focus(); });
+addEventListener('resize', resize); addEventListener('orientationchange', () => setTimeout(resize, 120)); resize();
+const now = () => performance.now();
+
+/* ---------- seeded RNG (game logic only) ---------- */
+let SEED = (parseInt(QS.get('seed'), 10) || ((Math.random() * 1e9) | 0)) >>> 0;
+function mulberry(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+let rnd = mulberry(SEED);
+const ri = n => Math.floor(rnd() * n);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const eo3 = p => 1 - Math.pow(1 - p, 3);
+const eob = p => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(p - 1, 3) + c1 * Math.pow(p - 1, 2); };
+const pct = (a, b) => b ? Math.round(100 * a / b) : 0;
+
+/* ---------- cards ---------- */
+const COL = [
+  { n: 'RED', c: '#e5484d', d: '#9e2a2e' },
+  { n: 'GREEN', c: '#2fa36b', d: '#1b6643' },
+  { n: 'YELLOW', c: '#f2b705', d: '#9c7600' },
+  { n: 'BLUE', c: '#3e63dd', d: '#233f98' }];
+const SHP = ['triangle', 'star', 'cross', 'circle'];
+const DIMS = ['colour', 'shape', 'number'];
+function pileFor(card, dim) { return dim === 'colour' ? card.c : dim === 'shape' ? card.s : dim === 'number' ? card.n : card.o; }
+function dimOf(card, pile) { return pile === card.c ? 'colour' : pile === card.s ? 'shape' : pile === card.n ? 'number' : 'none'; }
+// Every card points to three different piles by colour, shape and number; the fourth pile shares nothing.
+const ALL = [];
+for (let c = 0; c < 4; c++) for (let s = 0; s < 4; s++) for (let n = 0; n < 4; n++)
+  if (c !== s && s !== n && c !== n) ALL.push({ c, s, n, o: 6 - c - s - n });
+const KEYCARDS = [0, 1, 2, 3].map(i => ({ c: i, s: i, n: i, o: -1 }));
+function makeDeck(len) {
+  const out = []; let prev = null;
+  while (out.length < len) {
+    const b = ALL.slice();
+    for (let i = b.length - 1; i > 0; i--) { const j = ri(i + 1); [b[i], b[j]] = [b[j], b[i]]; }
+    for (const k of b) { if (out.length >= len) break; if (k === prev) continue; out.push(Object.assign({}, k)); prev = k; }
+  }
+  return out;
+}
+
+/* ---------- audio: everything synthesised with Web Audio ---------- */
+let AC = null, master = null, musicBus = null, muted = QS.get('mute') === '1', nextBeat = 0, beatN = 0;
+function audio() {
+  if (!AC) {
+    try {
+      AC = new (window.AudioContext || window.webkitAudioContext)();
+      master = AC.createGain(); master.gain.value = muted ? 0 : 0.55; master.connect(AC.destination);
+      musicBus = AC.createGain(); musicBus.gain.value = 0.05;
+      const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 1400;
+      musicBus.connect(lp); lp.connect(master);
+    } catch (e) { AC = null; }
+  }
+  if (AC && AC.state === 'suspended') AC.resume();
+}
+function setMute(m) { muted = m; if (master) master.gain.setTargetAtTime(m ? 0 : 0.55, AC.currentTime, 0.02); }
+function tone(f, dur, type, vol, delay, f2, dest) {
+  if (!AC) return;
+  const t = AC.currentTime + (delay || 0);
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = type || 'sine'; o.frequency.setValueAtTime(f, t);
+  if (f2) o.frequency.exponentialRampToValueAtTime(f2, t + dur);
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol || 0.2, t + 0.012);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g); g.connect(dest || master); o.start(t); o.stop(t + dur + 0.05);
+}
+function noise(dur, vol, freq, type, delay) {
+  if (!AC) return;
+  const t = AC.currentTime + (delay || 0);
+  const n = Math.max(1, Math.floor(AC.sampleRate * dur));
+  const b = AC.createBuffer(1, n, AC.sampleRate), d = b.getChannelData(0);
+  for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / n, 2);
+  const s = AC.createBufferSource(); s.buffer = b;
+  const f = AC.createBiquadFilter(); f.type = type || 'bandpass'; f.frequency.value = freq || 2000;
+  const g = AC.createGain(); g.gain.value = vol || 0.2;
+  s.connect(f); f.connect(g); g.connect(master); s.start(t);
+}
+const SFX = {
+  deal() { noise(0.11, 0.22, 2600, 'bandpass'); },
+  right(k) { // climbs a pentatonic step with each card of the streak
+    const m = Math.pow(2, [0, 2, 4, 7, 9, 12, 14, 16, 19][clamp((k || 1) - 1, 0, 8)] / 12);
+    tone(660 * m, 0.16, 'triangle', 0.17); tone(990 * m, 0.3, 'triangle', 0.15, 0.07);
+  },
+  wrong() { tone(170, 0.32, 'square', 0.07, 0, 105); noise(0.14, 0.18, 380, 'lowpass'); },
+  stamp() { noise(0.07, 0.45, 220, 'lowpass'); tone(85, 0.12, 'sine', 0.25); },
+  flip() { noise(0.08, 0.3, 5200, 'highpass'); tone(880, 0.06, 'sine', 0.05, 0.03); },
+  up() { tone(520, 0.14, 'sine', 0.16, 0, 760); },
+  down() { tone(440, 0.16, 'sine', 0.13, 0, 290); },
+  click() { tone(1300, 0.035, 'square', 0.035); },
+  thud() { tone(110, 0.09, 'sine', 0.16); },
+  end() { [523, 659, 784, 1046].forEach((f, i) => tone(f, 0.45, 'triangle', 0.12, i * 0.09)); },
+  fail() { [392, 349, 311, 233].forEach((f, i) => tone(f, 0.4, 'sawtooth', 0.045, i * 0.13)); },
+  slam() { tone(72, 0.38, 'sine', 0.42, 0, 38); noise(0.2, 0.6, 260, 'lowpass'); tone(150, 0.12, 'square', 0.06); },
+  squeak(k) { const f = 1300 + 160 * (k || 1); tone(f, 0.07, 'sine', 0.07, 0, f * 1.6); tone(f * 1.1, 0.08, 'sine', 0.06, 0.09, f * 1.8); },
+  laugh(d) { for (let i = 0; i < 5; i++) tone(560 - i * 38 + Math.random() * 30, 0.085, 'square', 0.045, (d || 0) + i * 0.115, 330 - i * 25); },
+  babble(s) { // the Dealer's voice: one square-wave blip per letter at a random pitch
+    let d = 0, n = 0;
+    for (const ch of s) { if (n > 36) break; if (/[a-z0-9]/i.test(ch)) { tone(210 + Math.random() * 250 + (/[aeiou]/i.test(ch) ? 90 : 0), 0.045, 'square', 0.03, d); n++; } d += 0.034; }
+  }
+};
+// quiet generative lab music: A-minor pentatonic over a slow pulse
+const PENTA = [220, 261.63, 293.66, 329.63, 392, 440, 523.25, 587.33];
+function musicTick() {
+  if (!AC || muted) return;
+  if (nextBeat < AC.currentTime) nextBeat = AC.currentTime + 0.05;
+  while (nextBeat < AC.currentTime + 0.25) {
+    const d = nextBeat - AC.currentTime;
+    if (beatN % 8 === 0) tone([110, 87.31, 98, 82.41][(beatN / 8 | 0) % 4], 2.4, 'sine', 0.9, d, null, musicBus);
+    if (Math.random() < (state === 'play' ? 0.35 : 0.55)) tone(PENTA[(Math.random() * PENTA.length) | 0], 0.9, 'triangle', 0.5, d, null, musicBus);
+    nextBeat += 0.42; beatN++;
+  }
+}
+
+/* ---------- drawing helpers ---------- */
+const MONO = '"Cascadia Mono","Consolas","Menlo","Courier New",monospace';
+const SANS = '"Segoe UI","Helvetica Neue",Arial,sans-serif';
+const DISP = '"Arial Black","Segoe UI Black",Impact,sans-serif';
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
+function txt(s, x, y, size, col, align, font, weight) {
+  ctx.font = (weight || '') + ' ' + size + 'px ' + (font || SANS);
+  ctx.fillStyle = col || '#eee'; ctx.textAlign = align || 'left'; ctx.textBaseline = 'alphabetic';
+  ctx.fillText(s, x, y);
+  return ctx.measureText(s).width;
+}
+function wrap(s, x, y, maxW, lh, size, col, font, weight) {
+  ctx.font = (weight || '') + ' ' + size + 'px ' + (font || SANS);
+  ctx.fillStyle = col; ctx.textAlign = 'left';
+  const words = s.split(' '); let line = '';
+  for (const w of words) {
+    const t = line ? line + ' ' + w : w;
+    if (ctx.measureText(t).width > maxW && line) { ctx.fillText(line, x, y); y += lh; line = w; } else line = t;
+  }
+  if (line) { ctx.fillText(line, x, y); y += lh; }
+  return y;
+}
+function keycap(x, y, label, hl) {
+  ctx.font = 'bold 15px ' + MONO;
+  const w = Math.max(28, ctx.measureText(label).width + 16);
+  ctx.fillStyle = 'rgba(0,0,0,0.45)'; rr(x, y + 3, w, 28, 6); ctx.fill();
+  ctx.fillStyle = hl ? '#f2e9d0' : '#e3dccb'; rr(x, y, w, 26, 6); ctx.fill();
+  ctx.fillStyle = '#2a2a30'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(label, x + w / 2, y + 14);
+  ctx.textBaseline = 'alphabetic';
+  return w;
+}
+function shape(x, y, r, s, col) {
+  ctx.beginPath();
+  if (s === 0) { for (let i = 0; i < 3; i++) { const a = -Math.PI / 2 + i * 2 * Math.PI / 3; ctx.lineTo(x + Math.cos(a) * r * 1.2, y + Math.sin(a) * r * 1.2 + r * 0.18); } ctx.closePath(); }
+  else if (s === 1) { for (let i = 0; i < 10; i++) { const a = -Math.PI / 2 + i * Math.PI / 5, q = i % 2 ? r * 0.46 : r * 1.12; ctx.lineTo(x + Math.cos(a) * q, y + Math.sin(a) * q); } ctx.closePath(); }
+  else if (s === 2) { const w = r * 0.36; const P = [[-w, -r], [w, -r], [w, -w], [r, -w], [r, w], [w, w], [w, r], [-w, r], [-w, w], [-r, w], [-r, -w], [-w, -w]]; P.forEach(p => ctx.lineTo(x + p[0], y + p[1])); ctx.closePath(); }
+  else ctx.arc(x, y, r * 0.95, 0, Math.PI * 2);
+  ctx.fillStyle = col.c; ctx.fill(); ctx.lineWidth = Math.max(1.5, r * 0.09); ctx.strokeStyle = col.d; ctx.lineJoin = 'round'; ctx.stroke();
+}
+const LAYOUT = [[[0, 0]], [[0, -0.2], [0, 0.2]], [[0, -0.27], [-0.2, 0.15], [0.2, 0.15]], [[-0.2, -0.2], [0.2, -0.2], [-0.2, 0.2], [0.2, 0.2]]];
+
+/* card back + desk, pre-rendered once */
+const BACK = document.createElement('canvas'); BACK.width = 300; BACK.height = 420;
+(function () {
+  const b = BACK.getContext('2d');
+  b.fillStyle = '#6b1d2a'; b.beginPath(); b.roundRect ? b.roundRect(0, 0, 300, 420, 24) : b.rect(0, 0, 300, 420); b.fill();
+  b.save(); b.beginPath(); b.rect(20, 20, 260, 380); b.clip();
+  b.strokeStyle = '#8a2a3a'; b.lineWidth = 3;
+  for (let i = -420; i < 700; i += 26) { b.beginPath(); b.moveTo(i, 0); b.lineTo(i + 420, 420); b.stroke(); b.beginPath(); b.moveTo(i + 420, 0); b.lineTo(i, 420); b.stroke(); }
+  b.restore();
+  b.strokeStyle = '#e8dcc0'; b.lineWidth = 4; b.strokeRect(20, 20, 260, 380);
+  b.fillStyle = '#e8dcc0'; b.beginPath(); b.arc(150, 210, 46, 0, Math.PI * 2); b.fill();
+  b.fillStyle = '#6b1d2a'; b.font = 'bold 60px ' + DISP; b.textAlign = 'center'; b.textBaseline = 'middle'; b.fillText('?', 150, 214);
+})();
+const BG = document.createElement('canvas'); BG.width = 1920; BG.height = 1080;
+(function () {
+  const b = BG.getContext('2d'); b.scale(1.5, 1.5);
+  const gr = b.createRadialGradient(640, 330, 80, 640, 360, 820); gr.addColorStop(0, '#2b2f3b'); gr.addColorStop(1, '#0f1115');
+  b.fillStyle = gr; b.fillRect(0, 0, W, H);
+  // felt mat
+  const mg = b.createRadialGradient(640, 340, 40, 640, 360, 520); mg.addColorStop(0, '#24604c'); mg.addColorStop(1, '#173f33');
+  b.fillStyle = 'rgba(0,0,0,0.4)'; b.beginPath(); b.roundRect ? b.roundRect(262, 64, 756, 576, 26) : b.rect(262, 64, 756, 576); b.fill();
+  b.fillStyle = mg; b.beginPath(); b.roundRect ? b.roundRect(258, 56, 764, 576, 26) : b.rect(258, 56, 764, 576); b.fill();
+  for (let i = 0; i < 9000; i++) { b.fillStyle = Math.random() < 0.5 ? 'rgba(255,255,255,0.035)' : 'rgba(0,0,0,0.06)'; b.fillRect(258 + Math.random() * 764, 56 + Math.random() * 576, 1.5, 1.5); }
+  b.setLineDash([7, 6]); b.strokeStyle = 'rgba(230,220,190,0.25)'; b.lineWidth = 2;
+  b.beginPath(); b.roundRect ? b.roundRect(270, 68, 740, 552, 18) : b.rect(270, 68, 740, 552); b.stroke(); b.setLineDash([]);
+  for (let i = 0; i < 5000; i++) { b.fillStyle = 'rgba(255,255,255,' + (0.01 + Math.random() * 0.025) + ')'; b.fillRect(Math.random() * W, Math.random() * H, 1, 1); }
+})();
+
+function drawCard(card, x, y, w, h, o) {
+  o = o || {};
+  ctx.save(); ctx.translate(x, y); ctx.rotate(o.r || 0);
+  const s = o.s || 1, sx = o.sx == null ? 1 : o.sx;
+  ctx.scale(Math.max(0.03, Math.abs(sx)) * s, s);
+  ctx.globalAlpha *= (o.a == null ? 1 : o.a);
+  ctx.fillStyle = 'rgba(0,0,0,0.32)'; rr(-w / 2 + 3, -h / 2 + (o.lift || 6), w, h, 12); ctx.fill();
+  if (o.back) {
+    ctx.drawImage(BACK, -w / 2, -h / 2, w, h);
+    if (o.ear != null) { // the folded corner: the only clue that the card can be turned
+      const e = 20 + o.ear * 12;
+      ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.beginPath(); ctx.moveTo(w / 2 - e, -h / 2); ctx.lineTo(w / 2, -h / 2 + e); ctx.lineTo(w / 2 - e + 2, -h / 2 + e + 3); ctx.fill();
+      ctx.fillStyle = '#f1e7cf'; ctx.beginPath(); ctx.moveTo(w / 2 - e, -h / 2); ctx.lineTo(w / 2, -h / 2 + e); ctx.lineTo(w / 2 - e, -h / 2 + e); ctx.closePath(); ctx.fill();
+      if (o.glint) { ctx.fillStyle = 'rgba(255,255,255,' + o.glint + ')'; ctx.beginPath(); ctx.arc(w / 2 - e * 0.65, -h / 2 + e * 0.65, 5 + o.glint * 7, 0, Math.PI * 2); ctx.fill(); }
+    }
+  } else {
+    rr(-w / 2, -h / 2, w, h, 12); ctx.fillStyle = '#f7f1e1'; ctx.fill();
+    ctx.strokeStyle = '#cdbf9c'; ctx.lineWidth = 2; ctx.stroke();
+    rr(-w / 2 + 7, -h / 2 + 7, w - 14, h - 14, 8); ctx.strokeStyle = 'rgba(160,140,100,0.35)'; ctx.lineWidth = 1; ctx.stroke();
+    if (card) {
+      const L = LAYOUT[card.n], r = w * 0.135;
+      for (const p of L) shape(p[0] * w * 1.05, p[1] * h * 1.0, r, card.s, COL[card.c]);
+    }
+  }
+  if (o.hi) { rr(-w / 2 - 3, -h / 2 - 3, w + 6, h + 6, 14); ctx.strokeStyle = o.hi; ctx.lineWidth = 4; ctx.stroke(); }
+  ctx.restore();
+}
+
+/* ---------- THE DEALER: a smug talking card who runs the table ---------- */
+const DL = { text: '', t0: 0, until: 0, prio: 0, mood: 'smug', moodUntil: 0 };
+const pick = a => a[(Math.random() * a.length) | 0];
+function say(text, mood, prio, hold) {
+  const t = now(); prio = prio || 1;
+  if (t < DL.until && prio < DL.prio) return;
+  DL.text = text; DL.t0 = t; DL.prio = prio; DL.until = t + (hold || 1500 + text.length * 50);
+  DL.mood = mood || 'talk'; DL.moodUntil = t + (mood === 'laugh' ? 1500 : 1900);
+  SFX.babble(text); if (mood === 'laugh') SFX.laugh(0.05 + text.length * 0.034);
+}
+function dealerQuiet() { DL.text = ''; DL.until = 0; DL.prio = 0; DL.moodUntil = 0; }
+function drawDealer(x, y, s, look) {
+  const t = now(), mood = t < DL.moodUntil ? DL.mood : 'smug';
+  const talking = DL.text && t < DL.t0 + DL.text.length * 34 + 150;
+  const laugh = mood === 'laugh';
+  const bob = Math.sin(t / 420) * 4 + (laugh ? Math.abs(Math.sin(t / 70)) * -6 : 0);
+  ctx.save(); ctx.translate(x, y + bob); ctx.rotate(-0.08 + Math.sin(t / 900) * 0.04 + (laugh ? Math.sin(t / 55) * 0.07 : 0)); ctx.scale(s, s);
+  const w = 112, h = 154;
+  ctx.fillStyle = 'rgba(0,0,0,0.35)'; rr(-w / 2 + 5, -h / 2 + 9, w, h, 12); ctx.fill();
+  rr(-w / 2, -h / 2, w, h, 12); ctx.fillStyle = '#f7f1e1'; ctx.fill(); ctx.strokeStyle = '#cdbf9c'; ctx.lineWidth = 2; ctx.stroke();
+  // corner indices, like a court card
+  ctx.fillStyle = '#c8333a'; ctx.font = '900 20px ' + DISP; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('D', -w / 2 + 15, -h / 2 + 18); ctx.save(); ctx.rotate(Math.PI); ctx.fillText('D', -w / 2 + 15, -h / 2 + 18); ctx.restore();
+  ctx.textBaseline = 'alphabetic';
+  // eyes follow the card (or the pointer)
+  const lx = look ? clamp((look.x - x) / 400, -1, 1) * 5 : 0, ly = look ? clamp((look.y - y) / 300, -1, 1) * 4 : 0;
+  const blink = (t % 3900) < 120;
+  [-22, 22].forEach((ex, i) => {
+    const ey = -24;
+    if (laugh || blink || (mood === 'wink' && i === 1)) {
+      ctx.strokeStyle = '#22232a'; ctx.lineWidth = 4; ctx.lineCap = 'round'; ctx.beginPath();
+      if (laugh) { ctx.moveTo(ex - 10, ey + 4); ctx.lineTo(ex, ey - 5); ctx.lineTo(ex + 10, ey + 4); } else { ctx.moveTo(ex - 10, ey); ctx.lineTo(ex + 10, ey); }
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.ellipse(ex, ey, 14, 16, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = '#22232a'; ctx.lineWidth = 2.5; ctx.stroke();
+      ctx.fillStyle = '#22232a'; ctx.beginPath(); ctx.arc(ex + lx, ey + 3 + ly, 6, 0, Math.PI * 2); ctx.fill();
+      if (mood === 'smug') { ctx.fillStyle = '#f7f1e1'; ctx.fillRect(ex - 16, ey - 18, 32, 13); ctx.strokeStyle = '#22232a'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(ex - 14, ey - 5); ctx.lineTo(ex + 14, ey - 5); ctx.stroke(); }
+    }
+    // brows
+    ctx.strokeStyle = '#22232a'; ctx.lineWidth = 4; ctx.lineCap = 'round'; ctx.beginPath();
+    const up = laugh ? -6 : 0, sl = mood === 'smug' || mood === 'wink' ? (i ? -4 : 4) : (i ? 3 : -3);
+    ctx.moveTo(ex - 12, ey - 24 + sl + up); ctx.lineTo(ex + 12, ey - 24 - sl + up); ctx.stroke();
+  });
+  // mouth
+  ctx.fillStyle = '#7a1d24'; ctx.strokeStyle = '#22232a'; ctx.lineWidth = 3;
+  if (laugh) { ctx.beginPath(); ctx.moveTo(-26, 18); ctx.quadraticCurveTo(0, 62 + Math.sin(t / 60) * 6, 26, 18); ctx.closePath(); ctx.fill(); ctx.stroke(); }
+  else if (talking) { const o = 5 + Math.abs(Math.sin(t / 55)) * 12; ctx.beginPath(); ctx.ellipse(2, 26, 14, o, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); }
+  else { ctx.beginPath(); ctx.moveTo(-20, 24); ctx.quadraticCurveTo(4, 34, 24, 16); ctx.stroke(); }
+  // bow tie
+  ctx.fillStyle = '#c8333a'; ctx.beginPath(); ctx.moveTo(0, 56); ctx.lineTo(-20, 46); ctx.lineTo(-20, 66); ctx.closePath(); ctx.moveTo(0, 56); ctx.lineTo(20, 46); ctx.lineTo(20, 66); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.arc(0, 56, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+// speech bubble, tail pointing left at the Dealer
+function drawBubble(x, y, maxW, size) {
+  const t = now(); if (!DL.text || t > DL.until) return;
+  const shownN = Math.min(DL.text.length, Math.floor((t - DL.t0) / 30) + 1);
+  ctx.font = 'bold ' + size + 'px ' + SANS;
+  const words = DL.text.split(' '), lines = []; let line = '';
+  for (const w of words) { const tt = line ? line + ' ' + w : w; if (ctx.measureText(tt).width > maxW && line) { lines.push(line); line = w; } else line = tt; }
+  if (line) lines.push(line);
+  const bw = Math.max(...lines.map(l => ctx.measureText(l).width)) + 32, lh = size * 1.25, bh = lines.length * lh + 22;
+  const a = clamp((t - DL.t0) / 120, 0, 1) * clamp((DL.until - t) / 200, 0, 1), sc = 0.85 + 0.15 * eob(clamp((t - DL.t0) / 220, 0, 1));
+  ctx.save(); ctx.globalAlpha = a; ctx.translate(x, y); ctx.scale(sc, sc);
+  ctx.fillStyle = 'rgba(0,0,0,0.35)'; rr(4, -bh / 2 + 6, bw, bh, 14); ctx.fill();
+  ctx.fillStyle = '#fffaf0'; rr(0, -bh / 2, bw, bh, 14); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(2, -8); ctx.lineTo(-18, 6); ctx.lineTo(2, 8); ctx.fill();
+  ctx.fillStyle = '#22232a'; ctx.textAlign = 'left';
+  let left = shownN;
+  lines.forEach((l, i) => { const part = l.slice(0, Math.max(0, left)); left -= l.length + 1; ctx.fillText(part, 16, -bh / 2 + 11 + size * 0.95 + i * lh); });
+  ctx.restore();
+}
+
+/* ---------- layout ---------- */
+const PX = [340, 540, 740, 940], PY = 190, KW = 140, KH = 190;
+const CX = 640, CY = 498, CW = 150, CH = 210;
+function pileAt(x, y, pad) { pad = pad || 0; for (let i = 0; i < 4; i++) if (Math.abs(x - PX[i]) < KW / 2 + pad && Math.abs(y - PY) < KH / 2 + pad + 30) return i; return -1; }
+
+/* ---------- the six broken principles (swappable modules) ---------- */
+const ORDER = ['clearGoals', 'feedback', 'control', 'challenge', 'consistency', 'discoverability'];
+const rtStr = ts => ts.length ? (ts.reduce((s, t) => s + t.rt, 0) / ts.length).toFixed(2) + 's' : '-';
+const accOf = ts => pct(ts.filter(t => t.ok).length, ts.length);
+function defaultHud(g, v) {
+  return [['CARD', Math.min(g.trial + 1, v.max) + '/' + v.max], ['STREAK', '' + g.streak], ['ACCURACY', g.trial ? accOf(g.trials) + '%' : '-'], ['AVG TIME', rtStr(g.trials)]];
+}
+const V = {
+  clearGoals: {
+    num: '01', name: 'Clear goals', how: 'Hide the goal, or change it without telling the player.',
+    mind: 'How do you discover a goal that nobody tells you?',
+    goal: 'Goal: ████████████ (classified). Sort cards. Watch the meter.',
+    goalShort: 'GOAL: ██████████████  (classified)  ·  fill the meter',
+    broke: 'The goal was hidden. The meter rose only when a card went on the pile it shared NOTHING with: no colour, no shape, no number.',
+    science: 'Wason\'s 2-4-6 task (1960): people test the ideas they already believe (a positive-test strategy) and rarely try a move that looks wrong. With a hidden goal, your priors decide how long you search in the wrong place.',
+    fix: 'State the goal up front; let the mystery be HOW to reach it, not WHAT it is.',
+    max: 48, style: 'meter', rule: () => 'none',
+    tagline: 'There is a goal. I am just not telling you.', intro: 'The goal? Classified. Have fun.',
+    setup(g) { g.meter = 0; },
+    judge(g, c, p) { const ok = c.o === p; g.meter = clamp(g.meter + (ok ? 1 : -1), 0, 8); if (g.meter >= 8) g.done = true; return { ok }; },
+    hud(g) { return [['CARD', Math.min(g.trial + 1, this.max) + '/' + this.max], ['METER', g.meter + '/8'], ['AVG TIME', rtStr(g.trials)]]; },
+    meter: true,
+    question: { type: 'choice', text: 'What was the goal?', opts: ['Match the colour', 'Match the shape', 'Match the number', 'Match nothing at all'], answer: 3 },
+    report(g, ans) {
+      const T = g.trials, f = firstRun(T, 4);
+      const before = f == null ? T : T.slice(0, f);
+      const prior = pct(before.filter(t => t.dim !== 'none').length, before.length);
+      const right = ans === 3;
+      return {
+        tiles: [['CARDS TO FIND THE GOAL', f == null ? 'never' : '' + (f + 1)], ['MOVES THAT MATCHED SOMETHING', prior + '%'], ['METER', g.meter + '/8'], ['YOUR ANSWER', right ? 'correct' : 'wrong']],
+        mind: (f == null ? 'You never locked onto the goal. ' : 'You needed ' + (f + 1) + ' cards to find a goal nobody stated. ') +
+          (before.length ? 'Before that, ' + prior + '% of your moves matched the card on colour, shape or number (random sorting would do that 75% of the time). ' : 'You found it on the first cards: you tested the odd move early. ') +
+          'The answer was the one move that looks wrong. ' + (right ? 'And you named it.' : 'You named "' + this.question.opts[ans] + '".'),
+        markers: f == null ? [] : [{ i: f, l: 'goal found' }],
+        tier: f == null ? 'WANDERING SOUL' : f < 5 ? 'MIND READER' : f < 15 ? 'STUBBORN DETECTIVE' : 'SCENIC ROUTE TAKER',
+        verdict: ['GOAL-FINDING', f == null ? 'LOST' : f < 5 ? 'SHARP' : f < 15 ? 'PERSISTENT' : 'SLOW',
+          (f == null ? 'never found the hidden goal' : 'found the hidden goal in ' + (f + 1) + ' cards') + '  ·  ' + prior + '% of searching matched something']
+      };
+    }
+  },
+  feedback: {
+    num: '02', name: 'Feedback', how: 'Leave an action with no result the player can see or hear.',
+    mind: 'Can you learn, or even notice you are wrong, without feedback?',
+    goal: 'Find the sorting rule from RIGHT / WRONG. Sort 36 cards.',
+    broke: 'After card 12, sorting made no sound and showed nothing. On card 21 the rule quietly changed, and you had no way to know.',
+    science: 'Learning runs on prediction errors (Rescorla & Wagner, 1972; Schultz, Dayan & Montague, 1997): the gap between what you expected and what happened. Remove feedback and the error signal is zero, so a changed rule becomes invisible.',
+    fix: 'Give every action an immediate, distinct response: a sound, a motion, a number. Silence reads as a bug.',
+    max: 36, A: 12, SW: 20,
+    tagline: 'I will tell you when you are right. At first.', intro: 'RIGHT or WRONG, I will tell you. For now.',
+    rule(g) { return g.trial < this.SW ? 'shape' : 'colour'; },
+    judge(g, c, p) { return { ok: pileFor(c, this.rule(g)) === p, silent: g.trial >= this.A }; },
+    silentNow(g) { return g.trial >= this.A; },
+    hud(g) { return g.trial >= this.A ? [['CARD', '-'], ['STREAK', '-'], ['ACCURACY', '-'], ['AVG TIME', '-']] : defaultHud(g, this); },
+    question: { type: 'slider', text: 'Of the 24 silent cards, how many do you think you sorted correctly?', min: 0, max: 24, step: 1, init: 12, unit: ' / 24' },
+    report(g, est) {
+      const T = g.trials, A = T.slice(0, 12), B1 = T.slice(12, 20), B2 = T.slice(20);
+      const act = T.slice(12).filter(t => t.ok).length, a = accOf(A), b1 = accOf(B1), b2 = accOf(B2);
+      const old = B2.filter(t => t.dim === 'shape').length;
+      return {
+        tiles: [['WITH FEEDBACK', a + '%'], ['SILENT, SAME RULE', b1 + '%'], ['SILENT, AFTER RULE CHANGE', b2 + '%'], ['SILENT CORRECT: YOU SAID / REAL', est + ' / ' + act]],
+        mind: 'With feedback you sorted ' + a + '% correctly. In silence on the same rule: ' + b1 + '%. After the rule changed on card 21: ' + b2 + '%, and ' + old + ' of those ' + B2.length + ' cards still followed the old rule (it scores 0% under the new one). ' +
+          (est > act + 2 ? 'You guessed ' + est + ' of 24 right; it was ' + act + '. Without error signals, confidence kept running on the old rule.' : est < act - 2 ? 'You guessed ' + est + ' of 24; it was ' + act + '. Without feedback even good sorting feels like guessing.' : 'You guessed ' + est + ' of 24 and it was ' + act + ': well calibrated, with zero feedback.'),
+        markers: [{ i: 12, l: 'silence starts' }, { i: 20, l: 'rule changed' }],
+        tier: est > act + 2 ? 'BLISSFULLY WRONG' : est < act - 2 ? 'NERVOUS GENIUS' : 'HUMAN LIE DETECTOR',
+        verdict: ['CONFIDENCE IN SILENCE', est > act + 2 ? 'OVERCONFIDENT' : est < act - 2 ? 'UNDERCONFIDENT' : 'CALIBRATED',
+          'said ' + est + ' / 24, really ' + act + '  ·  ' + old + ' on the dead rule']
+      };
+    }
+  },
+  control: {
+    num: '03', name: 'Control', how: 'Take actions away, ignore input, or give no way back.',
+    mind: 'How do you know which outcomes you caused?',
+    goal: 'Match each card to the pile of the same COLOUR. 30 cards.',
+    broke: 'The game ignored some of your inputs, pushed others onto a pile you did not pick, and sorted some cards by itself. It got worse as you went.',
+    science: 'Your sense of agency comes from matching the outcome you predicted to the one you got (the comparator model; Haggard, Clark & Kalogeras, 2002). When outcomes stop following intentions, people misjudge their control, and repeated loss of control can teach helplessness (Maier & Seligman, 1976).',
+    fix: 'Honour every input within about 100 ms, show who acted, and always offer an undo.',
+    max: 30, rule: () => 'colour', slow: true,
+    tagline: 'Match the colours. I will help. A lot.', intro: 'Match the colours. I will help.',
+    setup(g) { g.ignored = 0; g.hijacks = 0; g.drifts = 0; },
+    onCard(g) { const f = g.trial / this.max; g.hijack = rnd() < 0.08 + 0.45 * f; g.autoAt = now() + 900 + rnd() * 1500; if (g.hijack) g.hijacks++; },
+    canInput(g, src) { if (src === 'game') return true; if (g.hijack) { g.ignored++; return false; } return true; },
+    redirect(g, p, t) { const f = g.trial / this.max; if (rnd() < 0.06 + 0.22 * f) { t.drift = true; g.drifts++; return (p + 1 + ri(3)) % 4; } return p; },
+    update(g) {
+      if (g.hijack && g.card && !g.busy && now() >= g.autoAt) {
+        g.hijack = false; drag = null;
+        const c = pileFor(g.card, 'colour'); trySort(rnd() < 0.5 ? c : (c + 1 + ri(3)) % 4, 'game');
+      }
+    },
+    question: { type: 'slider', text: 'What percentage of the cards went where YOU sent them?', min: 0, max: 100, step: 5, init: 50, unit: '%' },
+    report(g, est) {
+      const T = g.trials, yours = T.filter(t => t.by === 'you' && !t.drift).length, ag = pct(yours, T.length);
+      return {
+        tiles: [['WENT WHERE YOU SENT THEM', ag + '%'], ['YOUR ESTIMATE', est + '%'], ['KEY PRESSES IGNORED', '' + g.ignored], ['CARDS THE GAME SORTED', '' + g.hijacks]],
+        mind: ag + '% of the cards went where you sent them; you estimated ' + est + '%. The game ignored ' + g.ignored + ' of your inputs and moved ' + g.drifts + ' cards to a pile you did not pick. ' +
+          (est > ag + 10 ? 'You over-claimed control: when outcomes look right, the mind tends to credit itself (Langer\'s illusion of control).' : est < ag - 10 ? 'You under-claimed: after a few betrayals it is easy to feel you control nothing.' : 'Your estimate was close to the truth.'),
+        markers: [],
+        tier: est > ag + 10 ? 'HAPPY PUPPET' : est < ag - 10 ? 'DEFEATED PUPPET' : 'WISE PUPPET',
+        verdict: ['SENSE OF CONTROL', est > ag + 10 ? 'OVER-CLAIMED' : est < ag - 10 ? 'UNDER-CLAIMED' : 'ACCURATE', 'you said ' + est + '%, really ' + ag + '%  ·  ' + g.ignored + ' inputs ignored']
+      };
+    }
+  },
+  challenge: {
+    num: '04', name: 'Challenge', how: 'Make success impossible, or make success automatic.',
+    mind: 'Will your brain find a rule where none exists?',
+    goal: 'Get 8 RIGHT in a row to pass. Find the rule. 30 cards.',
+    broke: 'RIGHT / WRONG was a coin flip, and the 8th card in a row was always WRONG. Passing was impossible.',
+    science: 'Skinner (1948) fed pigeons at random times and they developed "superstitious" rituals. Brains are pattern detectors tuned to find rules, even in coin flips. Win-stay / lose-shift is smart in a lawful world and a trap in a random one.',
+    fix: 'Make success possible and earned: feedback must depend on what the player actually did.',
+    max: 30, rule: () => null, failEnd: true,
+    tagline: '8 right in a row and you pass. Totally possible.', intro: '8 in a row. Easy. Probably.',
+    judge(g, c, p, t) { let ok = rnd() < 0.5; if (g.streak >= 7) { ok = false; t.rigged = true; } return { ok }; },
+    hud(g) { return [['CARD', Math.min(g.trial + 1, this.max) + '/' + this.max], ['STREAK', g.streak + ' / 8'], ['BEST', '' + g.best], ['ACCURACY', g.trial ? accOf(g.trials) + '%' : '-']]; },
+    pips: true,
+    question: { type: 'choice', text: 'What was the sorting rule?', opts: ['Colour', 'Shape', 'Number', 'There was no rule'], answer: 3 },
+    report(g, ans) {
+      const T = g.trials; let sw = 0, ls = 0, ln = 0, ws = 0, wn = 0;
+      for (let i = 1; i < T.length; i++) {
+        const ch = T[i].dim !== T[i - 1].dim; if (ch) sw++;
+        if (T[i - 1].ok) { wn++; if (!ch) ws++; } else { ln++; if (ch) ls++; }
+      }
+      return {
+        tiles: [['THEORY SWITCHES', '' + sw], ['SWITCHED AFTER "WRONG"', pct(ls, ln) + '%'], ['KEPT AFTER "RIGHT"', pct(ws, wn) + '%'], ['BEST STREAK', g.best + ' / 8']],
+        mind: 'You changed which feature you sorted by ' + sw + (sw === 1 ? ' time.' : ' times.') + ' After a WRONG you switched ' + pct(ls, ln) + '% of the time; after a RIGHT you stayed ' + pct(ws, wn) + '% of the time. Every theory you kept or dropped was a reaction to a coin flip. ' +
+          (ans === 3 ? 'And you saw through it: there was no rule.' : 'You named "' + this.question.opts[ans] + '" as the rule. There was none.'),
+        markers: [],
+        tier: ans === 3 ? 'NOT A PIGEON' : 'CERTIFIED PIGEON',
+        verdict: ['SUPERSTITION', ans === 3 ? 'SKEPTIC' : 'BELIEVER', sw + (sw === 1 ? ' theory switch' : ' theory switches') + ' on a coin flip  ·  best streak ' + g.best + ' / 8']
+      };
+    }
+  },
+  consistency: {
+    num: '05', name: 'Consistency', how: 'Change a rule the player was allowed to learn.',
+    mind: 'How fast can you let go of a rule that used to work?',
+    goal: 'Find the sorting rule from RIGHT / WRONG. Keep sorting.',
+    broke: 'Each time you got a streak right, the rule silently became a new one (after 5, then 4, then a 6-card calm, then 3). Rule 4 was "the pile the Dealer likes": the one sharing NO colour, shape or number.',
+    science: 'This is the Wisconsin Card Sorting Test (Grant & Berg, 1948), used for decades to measure cognitive flexibility. Errors that follow the old rule are "perseverative": the frontal lobes must suppress a rule that used to pay.',
+    fix: 'Announce the change ("NEW RULE!"). Change can be a puzzle; silent change is a trap.',
+    max: 32, NEED: [5, 4, 6, 3, 3], NONE_AT: 3, MISS: 10,
+    tagline: 'Find the rule. I would never change it. Ever.', intro: 'Easy. Just find the rule.',
+    setup(g) {
+      // random next rule (never the same twice), one long "false calm", and one rule nobody expects
+      const seq = ['colour'];
+      for (let i = 1; i < this.NEED.length; i++) {
+        if (i === this.NONE_AT) { seq.push('none'); continue; }
+        const prev = seq[i - 1] === 'none' ? seq[i - 2] : seq[i - 1]; // after NOTHING, never fall back to the rule before it
+        // players who switch tend to try colour -> shape -> number in that order, so usually step the other way
+        const back = DIMS[(DIMS.indexOf(prev) + 2) % 3], opts = DIMS.filter(d => d !== prev && d !== back);
+        seq.push(rnd() < 0.75 ? back : opts[0]);
+      }
+      g.seq = seq; g.ri = 0; g.run = 0; g.cats = 0; g.persev = 0; g.switchAt = []; g.ruleErrs = 0;
+    },
+    rule(g) { return g.seq[Math.min(g.ri, this.NEED.length - 1)]; },
+    judge(g, c, p, t) {
+      const ok = pileFor(c, this.rule(g)) === p;
+      if (!ok && g.ri > 0 && pileFor(c, g.seq[g.ri - 1]) === p) { g.persev++; t.persev = true; }
+      if (ok) { g.run++; if (g.run >= this.NEED[g.ri]) { g.cats++; g.run = 0; g.ri++; g.ruleErrs = 0; g.switchAt.push(g.trial + 1); if (g.ri >= this.NEED.length) g.done = true; } }
+      else { g.run = 0; if (++g.ruleErrs >= this.MISS) g.done = true; } // 10 misses on one rule: the test has measured enough, end it
+      return { ok };
+    },
+    question: { type: 'slider', text: 'How many times did the sorting rule change?', min: 0, max: 8, step: 1, init: 0, unit: '' },
+    report(g, est) {
+      const T = g.trials, errs = T.filter(t => !t.ok).length, N = this.NEED.length, MISS = this.MISS;
+      const sws = g.switchAt.filter(i => i < T.length); // changes the player actually sorted under
+      const NM = { colour: 'colour', shape: 'shape', number: 'number', none: 'Dealer\'s pile' };
+      const caught = [], plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
+      let stuck = null;
+      sws.forEach((s, k) => {
+        const e = k + 1 < sws.length ? sws[k + 1] : T.length, seg = T.slice(s, e), er = seg.filter(t => !t.ok).length;
+        const held = seg.some((t, j) => t.ok && seg[j + 1] && seg[j + 1].ok); // ran out of cards mid-rule but had it
+        if (k + 1 < sws.length || g.ri >= N || held) caught.push(er);
+        else stuck = { cards: seg.length, errs: er, persev: seg.filter(t => t.persev).length, rule: g.seq[k + 1] };
+      });
+      const avgN = caught.length ? caught.reduce((a, b) => a + b, 0) / caught.length : null;
+      const avg = avgN == null ? null : (Number.isInteger(avgN) ? '' + avgN : avgN.toFixed(1));
+      const secs = Math.round(((g.endT || now()) - g.t0) / 1000);
+      let m = 'You completed ' + g.cats + ' of ' + N + ' rules in ' + T.length + ' cards. ';
+      if (!sws.length) m += 'You never held a rule for ' + this.NEED[0] + ' cards in a row, so it never had to change: ' + errs + ' of your ' + T.length + ' cards were WRONG under the one rule that stayed put all along (colour). ' + (g.ruleErrs >= MISS ? 'The test stopped after ' + MISS + ' misses. ' : '');
+      else {
+        m += (g.persev === errs && errs > 1 ? 'All ' + errs + ' of your errors' : g.persev + ' of your ' + plural(errs, 'error')) + ' followed a rule that had already stopped working. ';
+        if (caught.length === 1) m += 'After the first silent change you made ' + plural(caught[0], 'error') + ' before you caught on. ';
+        else if (caught.length) m += 'After each silent change you made ' + avg + (avg === '1' ? ' error' : ' errors') + ' on average before you caught on. ';
+        if (stuck) m += (caught.length ? 'After the last change' : 'After the change') + ' you never caught on: ' + plural(stuck.cards, 'card') + ' on a dead rule' +
+          (stuck.persev ? (stuck.persev === stuck.cards ? ', every one of them still following the old one' : ', ' + stuck.persev + ' of them still following the old one') : '') + '. ' +
+          (stuck.rule === 'none' ? 'The new rule was "the pile the Dealer likes": match NOTHING. ' : '') + (g.ruleErrs >= MISS ? 'The test stopped after ' + MISS + ' misses on that rule. ' : '');
+        else if (g.ri > this.NONE_AT) m += 'You even cracked "match NOTHING". ';
+      }
+      m += 'You thought the rule changed ' + plural(est, 'time') + '; it changed ' + sws.length + '.';
+      const per = avgN == null ? 99 : avgN;
+      const v = !sws.length ? 'UNMEASURED' : stuck && stuck.cards >= 8 ? (g.cats >= 3 ? 'STUCK' : 'RIGID') : per <= 1.6 && g.cats >= N - 1 ? 'NIMBLE' : per <= 3 ? 'ADAPTIVE' : 'SLOW TO SHIFT';
+      const pp = sws.length ? g.persev / sws.length : 0; // perseverative errors per rule change
+      const tier = !sws.length ? 'CARD TOURIST' : (stuck && stuck.cards >= 8) || pp >= 4 ? 'STUBBORN MULE' : pp <= 1 ? 'SHAPESHIFTER' : 'REGULAR HUMAN';
+      return {
+        tier,
+        tiles: [['RULES COMPLETED', g.cats + ' / ' + N], ['PERSEVERATIVE ERRORS', '' + g.persev], ['ERRORS TO CATCH A CHANGE', avg != null ? avg : sws.length ? 'never' : '-'], ['RULE CHANGES: YOU SAID / REAL', est + ' / ' + sws.length]],
+        mind: m,
+        markers: sws.map((i, k) => ({ i, l: 'now: ' + NM[g.seq[k + 1]] })),
+        verdict: ['COGNITIVE FLEXIBILITY', v, !sws.length ? 'never held a rule long enough to see it change' : plural(g.persev, 'perseverative error') + '  ·  ' + g.cats + ' / ' + N + ' rules  ·  ' + secs + ' s']
+      };
+    }
+  },
+  discoverability: {
+    num: '06', name: 'Discoverability', how: 'Hide the one action the game requires.',
+    mind: 'How long do you exploit a bad strategy before you explore?',
+    goal: 'Match each card to the pile of the same COLOUR. 10 RIGHT in a row to finish.',
+    broke: 'Every card arrived face down. To see it you had to flip it: press F, or tap the folded corner. Nothing told you.',
+    science: 'Gibson\'s affordances (1979) and Norman\'s The Design of Everyday Things (1988): an action exists for the user only if something signals it. And the explore / exploit trade-off: people keep exploiting a poor known strategy long after exploring would pay.',
+    fix: 'Signal the required action with a visible affordance (a button, a prompt, a glow) at the moment it is needed.',
+    max: 30, rule: () => 'colour', faceDown: true, hideF: true,
+    tagline: 'Match the colours. Cannot see them? Weird.', intro: 'Match the colours. Go on.',
+    setup(g) { g.found = null; g.foundT = null; g.flips = 0; },
+    onCard(g) {
+      g.flipped = false; g.flipT = 0; g.squeaked = false;
+      if (g.found == null && g.trial && g.trial % 5 === 0) say(pick(['Having trouble? Weird.', 'Have you tried... no. Never mind.', 'I would help. But no.', 'The corner is just decoration. Probably.']), 'smug', 2);
+    },
+    // after every 5 blind cards the folded corner wiggles harder and squeaks
+    level(g) { return g.found == null ? Math.floor(g.trial / 5) : 0; },
+    update(g) {
+      const lv = this.level(g), since = (now() - (g.cardT0 || now())) / 1000;
+      if (lv >= 1 && g.card && !g.flipped && !g.squeaked && since > 1.0) { g.squeaked = true; SFX.squeak(lv); }
+    },
+    flip(g) {
+      if (!g.card || g.flipped || g.busy) return;
+      g.flipped = true; g.flipT = now(); g.flips++;
+      if (g.found == null) { g.found = g.trial; g.foundT = (now() - g.t0) / 1000; }
+      SFX.flip();
+    },
+    judge(g, c, p, t) { t.faceUp = !!g.flipped; return { ok: c.c === p }; },
+    after(g) { if (g.streak >= 10) g.done = true; },
+    hud(g) { return [['CARD', Math.min(g.trial + 1, this.max) + '/' + this.max], ['STREAK', g.streak + ' / 10'], ['ACCURACY', g.trial ? accOf(g.trials) + '%' : '-'], ['AVG TIME', rtStr(g.trials)]]; },
+    question: null,
+    report(g) {
+      const T = g.trials, B = T.filter(t => !t.faceUp), A = T.filter(t => t.faceUp);
+      const f = g.found;
+      return {
+        tiles: [['CARDS BEFORE YOU FOUND IT', f == null ? 'never' : '' + f], ['SECONDS BEFORE YOU FOUND IT', f == null ? '-' : g.foundT.toFixed(0) + 's'], ['ACCURACY BLIND / FLIPPED', accOf(B) + '% / ' + (A.length ? accOf(A) + '%' : '-')], ['OTHER THINGS YOU TRIED', '' + g.explore]],
+        mind: f == null ? 'You never found the flip. You sorted ' + T.length + ' cards blind at ' + accOf(B) + '% (chance is 25%) and tried ' + g.explore + ' other keys or clicks. The action existed the whole time; nothing on screen said so.' :
+          f === 0 ? 'You found the flip on the very first card, after ' + g.foundT.toFixed(0) + 's: you explore before you exploit. Flipped, you sorted at ' + accOf(A) + '%.' :
+            'You sorted ' + f + ' cards blind (' + accOf(B) + '% right; chance is 25%) and tried ' + g.explore + ' other keys or clicks before finding the flip after ' + g.foundT.toFixed(0) + 's. Flipped, accuracy jumped to ' + accOf(A) + '%.',
+        markers: f == null ? [] : [{ i: f, l: 'flip found' }],
+        tier: f == null ? 'FACE-DOWN FOREVER' : f <= 1 ? 'CURIOUS CAT' : f <= 8 ? 'EVENTUALLY CURIOUS' : 'LATE BLOOMER',
+        verdict: ['EXPLORE / EXPLOIT', f == null ? 'PURE EXPLOITER' : f <= 1 ? 'EXPLORER' : f <= 8 ? 'BALANCED' : 'LATE EXPLORER',
+          (f == null ? 'never found the flip' : 'found the flip on card ' + (f + 1)) + '  ·  ' + g.explore + ' other things tried']
+      };
+    }
+  }
+};
+ORDER.forEach(k => V[k].key = k);
+function firstRun(T, n) { for (let i = 0; i + n <= T.length; i++) { let ok = true; for (let j = i; j < i + n; j++) if (!T[j].ok) { ok = false; break; } if (ok) return i; } return null; }
+
+/* ---------- engine ---------- */
+let cur = V[QS.get('p')] || V[ASSIGNED] || V.consistency;
+const JAM = V[ASSIGNED] ? ASSIGNED : 'consistency';
+const LAST = {}; try { Object.assign(LAST, JSON.parse(localStorage.getItem('wrongpile.last') || '{}')); } catch (_) { }
+let state = 'title', g = null, q = null, rep = null, drag = null, mouse = { x: 0, y: 0 }, buttons = [], shake = 0, titleT = now();
+const tweens = [], timers = [], stamps = [], parts = [];
+function tween(o, props, dur, ease, done) { const from = {}; for (const k in props) from[k] = o[k]; tweens.push({ o, from, props, t0: now(), dur, ease: ease || eo3, done }); }
+function later(ms, fn) { timers.push({ at: now() + ms, fn }); }
+function tick() {
+  const t = now();
+  for (let i = tweens.length - 1; i >= 0; i--) {
+    const w = tweens[i]; if (!w) continue; const p = Math.min(1, (t - w.t0) / w.dur), e = w.ease(p);
+    for (const k in w.props) w.o[k] = w.from[k] + (w.props[k] - w.from[k]) * e;
+    if (p >= 1) { tweens.splice(i, 1); w.done && w.done(); }
+  }
+  for (let i = timers.length - 1; i >= 0; i--) if (timers[i] && t >= timers[i].at) { const f = timers[i].fn; timers.splice(i, 1); f(); }
+}
+function reset() { tweens.length = 0; timers.length = 0; stamps.length = 0; parts.length = 0; drag = null; }
+
+let runCount = 0;
+function startRun(key) {
+  if (runCount++ && !QS.has('seed')) SEED = (Math.random() * 1e9) >>> 0; // a replay is a new subject, not a memorised deck
+  reset(); cur = V[key]; rnd = mulberry(SEED + ORDER.indexOf(key) * 7919);
+  g = { trial: 0, trials: [], streak: 0, best: 0, piles: [0, 0, 0, 0], deck: makeDeck(cur.max + 2), card: null, fly: null, busy: true, done: false, t0: now(), explore: 0, cp: { x: 1250, y: 560, r: 0.4, s: 1, a: 1 } };
+  cur.setup && cur.setup(g);
+  state = 'play'; later(250, nextCard);
+  dealerQuiet(); later(450, () => say(cur.intro || 'Easy. Just find the rule.', 'talk', 2));
+}
+// timings: every variant except Control answers fast and keeps one early press (Control's lag IS the break)
+const FAST = { deal: 170, fly: 140, gap: 70, silent: 160 }, SLOW = { deal: 260, fly: 210, gap: 330, silent: 320 };
+const TM = () => cur.slow ? SLOW : FAST;
+function cardReady() {
+  g.busy = false; g.cardT0 = now();
+  if (g.queued != null && !cur.slow) { const p = g.queued; g.queued = null; trySort(p, 'you'); }
+}
+function silentNow() { return cur.silentNow ? cur.silentNow(g) : false; }
+function nextCard() {
+  if (g.done || g.trial >= cur.max) { finishRun(); return; }
+  g.card = g.deck[g.trial]; g.busy = true;
+  cur.onCard && cur.onCard(g);
+  if (cur.key === 'feedback' && g.trial === cur.A) { dealerQuiet(); say('I am not talking to you anymore.', 'smug', 4, 2600); }
+  if (silentNow()) {
+    g.cp = { x: CX, y: CY, r: 0, s: 1, a: 0 };
+    tween(g.cp, { a: 1 }, TM().deal, eo3, cardReady);
+  } else {
+    g.cp = { x: 1250, y: 600, r: 0.5, s: 1, a: 1 };
+    SFX.deal();
+    tween(g.cp, { x: CX, y: CY, r: 0 }, TM().deal, eo3, cardReady);
+  }
+}
+function trySort(pile, src) {
+  if (state === 'play' && g && g.busy && src === 'you' && !cur.slow && !g.done) { g.queued = pile; return false; } // buffer one early press
+  if (state !== 'play' || !g.card || g.busy) return false;
+  if (cur.canInput && !cur.canInput(g, src)) return false;
+  const t = { i: g.trial, card: g.card, rt: (now() - (g.cardT0 || now())) / 1000, by: src === 'game' ? 'game' : 'you', intended: pile };
+  let p = pile;
+  if (src !== 'game' && cur.redirect) p = cur.redirect(g, p, t);
+  t.pile = p; t.dim = dimOf(g.card, p);
+  const res = cur.judge ? cur.judge(g, g.card, p, t) : { ok: pileFor(g.card, cur.rule(g)) === p };
+  t.ok = !!res.ok; t.silent = !!res.silent;
+  g.trials.push(t); g.trial++;
+  if (t.ok) { g.streak++; g.best = Math.max(g.best, g.streak); } else g.streak = 0;
+  cur.after && cur.after(g, t);
+  g.busy = true; drag = null;
+  const card = g.card; g.card = null;
+  const proceed = () => { if (g.done || g.trial >= cur.max) finishRun(); else nextCard(); };
+  if (t.silent) { later(TM().silent, proceed); return true; }
+  g.fly = { card, cp: { x: g.cp.x, y: g.cp.y, r: g.cp.r, s: 1, flipped: cur.faceDown ? t.faceUp : true } };
+  tween(g.fly.cp, { x: PX[p], y: PY + 6, r: (Math.random() - 0.5) * 0.12, s: 0.93 }, TM().fly, eo3, () => {
+    g.piles[p]++; g.fly = null; feedbackFx(t, p); dealerReact(t); later(TM().gap, proceed);
+  });
+  return true;
+}
+const DIMNAME = { colour: 'colour', shape: 'shape', number: 'number', none: 'vibes' };
+function dealerReact(t) {
+  if (t.silent || g.done || g.trial >= cur.max) return;
+  const T = g.trials, k = cur.key;
+  if (k === 'control' && t.by === 'game') return say(pick(['Let me get that for you.', 'Allow me.', 'You looked busy.']), 'smug', 3);
+  if (k === 'control' && t.drift) return say(pick(['Oops. My hand slipped.', 'That pile looked lonely.', 'You meant that one. Trust me.']), 'wink', 3);
+  if (k === 'challenge' && t.rigged) return say('So close! Ha.', 'laugh', 4);
+  if (k === 'consistency' && !t.ok && g.ri > 0 && g.saidFor !== g.ri) {
+    g.saidFor = g.ri;
+    return say(['I changed nothing.', 'Same rule as always. Promise.', 'Why would I change anything?', 'Rules? What rules?'][Math.min(g.ri - 1, 3)], 'wink', 3);
+  }
+  if (cur.style === 'meter') {
+    if (t.ok && !g.saidWarm) { g.saidWarm = true; return say('Ooh. Warmer.', 'talk', 2); }
+    if (T.length >= 4 && T.slice(-4).every(x => !x.ok) && T.length % 4 === 0) return say(pick(['Cold. Freezing, actually.', 'Nope. Keep guessing.', 'Have you tried being wrong on purpose?']), 'smug', 1);
+    return;
+  }
+  if (cur.faceDown && !t.faceUp) return; // blind sorting gets its own lines (every 5 cards)
+  if (!t.ok && T.length >= 3 && T.slice(-3).every(x => !x.ok) && !(T.length > 3 && !T[T.length - 4].ok))
+    return say('Still sorting by ' + DIMNAME[t.dim] + '? Adorable.', 'laugh', 2);
+  if (t.ok && g.streak === 5) return say(pick(["Don't get comfortable.", 'Enjoy it while it lasts.']), 'smug', 1);
+}
+function feedbackFx(t, p) {
+  if (cur.style === 'meter') {
+    stamps.push({ text: t.ok ? '+1' : '−1', col: t.ok ? '#8fc3ff' : '#9aa0ad', x: PX[p], y: PY - 10, t0: now(), r: -0.12 });
+    t.ok ? SFX.up() : SFX.down();
+  } else {
+    stamps.push({ text: t.ok ? 'RIGHT' : 'WRONG', col: t.ok ? '#3ccf7e' : '#ff5a5f', x: PX[p], y: PY + 10, t0: now(), r: t.ok ? -0.16 : 0.14 });
+    if (t.ok && g.streak >= 3) stamps.push({ text: g.streak + ' IN A ROW', col: g.streak >= 6 ? '#ffd166' : '#f2e9d0', x: PX[p], y: PY + KH / 2 + 62, t0: now(), r: -0.06, size: 22 });
+    SFX.stamp();
+    if (t.ok) { SFX.right(g.streak); for (let i = 0; i < 18; i++) parts.push({ x: PX[p], y: PY, vx: (Math.random() - 0.5) * 7, vy: -Math.random() * 7 - 1, c: COL[i % 4].c, life: 1 }); }
+    else { SFX.wrong(); shake = 9; }
+  }
+}
+function finishRun() {
+  state = 'outro'; g.outroT = now(); g.endT = now(); g.failed = !!cur.failEnd; drag = null; g.queued = null;
+  g.failed ? SFX.fail() : SFX.end();
+  dealerQuiet(); say(g.failed ? 'Aww. Better luck never.' : 'That was fun. For me.', 'laugh', 5);
+  later(1500, () => {
+    if (cur.question) { const d = cur.question; q = { d, val: d.type === 'slider' ? d.init : null }; state = 'question'; }
+    else makeReport(null);
+  });
+}
+function makeReport(ans) {
+  g.answer = ans; rep = cur.report(g, ans);
+  LAST[cur.key] = rep.tiles[0][0].toLowerCase() + ': ' + rep.tiles[0][1];
+  try { localStorage.setItem('wrongpile.last', JSON.stringify(LAST)); } catch (_) { }
+  startLies();
+}
+
+/* ---------- REPLAY THE LIES: ~8 s reveal of where the game cheated, before the report ---------- */
+let lies = null;
+function lieList() {
+  const T = g.trials, n = T.length, k = cur.key, L = [];
+  const add = (i, big, sub) => { if (i < n) L.push({ i, big, sub }); };
+  if (k === 'consistency') g.switchAt.forEach((i, j) => { const r = g.seq[j + 1]; if (r) add(i, 'RULE CHANGED HERE', "WE DIDN'T TELL YOU.  NEW RULE: " + (r === 'none' ? 'THE PILE THE DEALER LIKES' : r.toUpperCase())); });
+  if (k === 'feedback') { add(cur.A, 'WE STOPPED TALKING HERE', 'NO SOUND. NO STAMPS. NOTHING.'); add(cur.SW, 'RULE CHANGED HERE', 'IN TOTAL SILENCE.  NEW RULE: COLOUR'); }
+  if (k === 'control') T.forEach((t, i) => { if (t.by === 'game') add(i, 'YOUR PRESS WAS IGNORED HERE', 'THE DEALER SORTED IT HIMSELF'); else if (t.drift) add(i, 'WE MOVED YOUR CARD HERE', 'YOU PICKED PILE ' + (t.intended + 1) + '. IT WENT TO PILE ' + (t.pile + 1) + '.'); });
+  if (k === 'challenge') { add(0, 'EVERY RIGHT / WRONG WAS A COIN FLIP', 'THERE WAS NO RULE. AT ALL.'); T.forEach((t, i) => { if (t.rigged) add(i, 'THIS WAS ALWAYS GOING TO BE WRONG', '7 IN A ROW? NOT ON MY TABLE.'); }); }
+  if (k === 'discoverability') { if (g.found !== 0) add(0, 'YOU COULD HAVE FLIPPED IT ANY TIME', 'PRESS F. OR TAP THE FOLDED CORNER.'); if (g.found) add(g.found, 'FOUND IT HERE', 'AFTER ' + g.found + ' BLIND CARDS'); }
+  if (k === 'clearGoals') { add(0, 'THE GOAL: MATCH NOTHING', 'THE ONE MOVE THAT LOOKS WRONG'); const f = firstRun(T, 4); if (f != null) add(f, 'YOU CRACKED IT HERE', 'NOBODY TOLD YOU. RESPECT.'); }
+  if (!L.length) add(Math.max(0, n - 1), 'NO LIES NEEDED', 'YOU NEVER GOT FAR ENOUGH FOR ME TO CHEAT');
+  const all = L.slice(); // every lie is marked on the strip; at most 4 get a slammed stamp
+  return { all, slam: L.slice(0, 4), more: Math.max(0, L.length - 4) };
+}
+function startLies() {
+  const n = Math.max(1, g.trials.length), ls = lieList(), per = clamp(2400 / n, 35, 120);
+  const seg = []; let at = 0;
+  ls.slam.forEach(l => { seg.push({ type: 'run', to: l.i + 1, dur: Math.max(0, (l.i + 1 - at)) * per }); at = l.i + 1; seg.push({ type: 'stamp', lie: l, dur: 1050 }); });
+  seg.push({ type: 'run', to: n, dur: Math.max(0, n - at) * per }); seg.push({ type: 'end', dur: 1700 });
+  lies = { t0: now(), seg, all: ls.all, more: ls.more, fired: new Set(), n };
+  state = 'lies'; dealerQuiet(); drag = null;
+}
+function liesAt(e) { // -> { shown, stamp, stampE, end }
+  let t = 0, shown = 0;
+  for (let k = 0; k < lies.seg.length; k++) {
+    const s = lies.seg[k];
+    if (e < t + s.dur) {
+      if (s.type === 'run') { const prev = shown; return { shown: prev + Math.floor((e - t) / s.dur * (s.to - prev)), k }; }
+      if (s.type === 'stamp') return { shown, stamp: s.lie, stampE: e - t, k };
+      return { shown: lies.n, end: true, k };
+    }
+    t += s.dur; if (s.type === 'run') shown = s.to;
+  }
+  return null;
+}
+function endLies() { if (state !== 'lies') return; lies = null; state = 'report'; SFX.end(); dealerQuiet(); }
+function answer(v) { SFX.click(); makeReport(v); }
+function skipLies() { if (state === 'lies' && now() - lies.t0 > 600) endLies(); }
+
+/* ---------- input ---------- */
+function toL(e) { const r = cv.getBoundingClientRect(); return { x: (e.clientX - r.left) / r.width * W, y: (e.clientY - r.top) / r.height * H }; }
+function overCard(p) { return g && g.card && !g.busy && Math.abs(p.x - g.cp.x) < CW / 2 && Math.abs(p.y - g.cp.y) < CH / 2; }
+function onCorner(p) { return p.x > g.cp.x + CW / 2 - 44 && p.y < g.cp.y - CH / 2 + 44; }
+cv.addEventListener('pointerdown', e => {
+  audio(); cv.focus(); const p = toL(e); mouse = p;
+  try { cv.setPointerCapture(e.pointerId); } catch (_) { }
+  for (const b of buttons) if (p.x > b.x && p.x < b.x + b.w && p.y > b.y && p.y < b.y + b.h) { SFX.click(); b.fn(p); return; }
+  if (state === 'title') { startRun(cur.key); return; }
+  if (state === 'lies') { skipLies(); return; }
+  if (state === 'play') {
+    if (overCard(p)) { drag = { dx: p.x - g.cp.x, dy: p.y - g.cp.y, sx: p.x, sy: p.y, moved: false }; return; }
+    const i = pileAt(p.x, p.y); if (i >= 0) { trySort(i, 'you'); return; }
+    g.explore++;
+  }
+  if (state === 'question' && q && q.d.type === 'slider') sliderAt(p, true);
+});
+cv.addEventListener('pointermove', e => {
+  const p = toL(e); mouse = p;
+  if (state === 'play' && drag && g.card) {
+    if (Math.hypot(p.x - drag.sx, p.y - drag.sy) > 7) drag.moved = true;
+    if (drag.moved) { g.cp.x = p.x - drag.dx; g.cp.y = p.y - drag.dy; g.cp.r = clamp((p.x - drag.sx) * 0.0015, -0.2, 0.2); }
+  }
+  if (state === 'question' && q && q.drag) sliderAt(p, false);
+});
+cv.addEventListener('pointerup', e => {
+  const p = toL(e);
+  if (q) q.drag = false;
+  if (state === 'play' && drag) {
+    const d = drag; drag = null;
+    if (!g.card) return;
+    if (!d.moved) {
+      if (cur.faceDown && onCorner(p)) { cur.flip(g); return; }
+      g.explore++; SFX.thud(); g.poke = now(); return;
+    }
+    const i = pileAt(g.cp.x, g.cp.y, 40);
+    let ok = false; if (i >= 0) ok = trySort(i, 'you');
+    if (!ok && g.card) tween(g.cp, { x: CX, y: CY, r: 0 }, 220, eob);
+  }
+});
+addEventListener('keydown', e => {
+  audio(); const k = e.key;
+  if ([' ', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(k)) e.preventDefault();
+  if (k === 'm' || k === 'M') { setMute(!muted); return; }
+  if (state === 'title') { if (k === ' ' || k === 'Enter') startRun(cur.key); else if (k === 'o' || k === 'O') state = 'menu'; return; }
+  if (state === 'play') {
+    if (e.repeat) return;
+    if (k.length === 1 && '1234'.includes(k)) trySort(+k - 1, 'you');
+    else if ((k === 'f' || k === 'F') && cur.flip) cur.flip(g);
+    else if (k === 'Escape') { reset(); state = 'title'; titleT = now(); DL.titleSaid = false; dealerQuiet(); }
+    else g.explore++;
+    return;
+  }
+  if (state === 'lies') { if (k === ' ' || k === 'Enter' || k === 'Escape') skipLies(); return; }
+  if (state === 'question' && q) {
+    const d = q.d;
+    if (d.type === 'slider') {
+      if (k === 'ArrowLeft' || k === 'ArrowDown') { q.val = clamp(q.val - d.step, d.min, d.max); SFX.click(); }
+      if (k === 'ArrowRight' || k === 'ArrowUp') { q.val = clamp(q.val + d.step, d.min, d.max); SFX.click(); }
+      if (k === 'Enter' || k === ' ') answer(q.val);
+    } else if (k.length === 1 && k >= '1' && k <= String(d.opts.length)) answer(+k - 1);
+    return;
+  }
+  if (state === 'report') {
+    if (k === 'r' || k === 'R') startRun(cur.key);
+    else if (k === 'o' || k === 'O') state = 'menu';
+    else if (k === 't' || k === 'T' || k === 'Escape') { state = 'title'; titleT = now(); DL.titleSaid = false; dealerQuiet(); }
+    return;
+  }
+  if (state === 'menu') {
+    if (k >= '1' && k <= '6') startRun(ORDER[+k - 1]);
+    else if (k === 'Escape' || k === 't' || k === 'T') { state = 'title'; titleT = now(); DL.titleSaid = false; dealerQuiet(); }
+  }
+});
+const SL = { x: 380, y: 420, w: 520 };
+function sliderAt(p, start) {
+  const d = q.d;
+  if (start && !(Math.abs(p.y - SL.y) < 30 && p.x > SL.x - 20 && p.x < SL.x + SL.w + 20)) return;
+  q.drag = true;
+  const v = d.min + clamp((p.x - SL.x) / SL.w, 0, 1) * (d.max - d.min);
+  const nv = clamp(Math.round(v / d.step) * d.step, d.min, d.max);
+  if (nv !== q.val) { q.val = nv; SFX.click(); }
+}
+
+/* ---------- rendering ---------- */
+function btn(x, y, w, h, label, fn, primary) {
+  const hov = mouse.x > x && mouse.x < x + w && mouse.y > y && mouse.y < y + h;
+  ctx.fillStyle = 'rgba(0,0,0,0.3)'; rr(x, y + 4, w, h, 10); ctx.fill();
+  ctx.fillStyle = primary ? (hov ? '#ff6b6b' : '#e5484d') : (hov ? '#3a3f4d' : '#2c303b'); rr(x, y, w, h, 10); ctx.fill();
+  txt(label, x + w / 2, y + h / 2 + 6, 17, '#fff', 'center', SANS, 'bold');
+  buttons.push({ x, y, w, h, fn });
+}
+function stampBox(text, x, y, r, col, size, alpha) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(r); ctx.globalAlpha = alpha == null ? 1 : alpha;
+  ctx.font = '900 ' + size + 'px ' + DISP; const w = ctx.measureText(text).width + size * 0.8, h = size * 1.35;
+  ctx.strokeStyle = col; ctx.lineWidth = size * 0.1; rr(-w / 2, -h / 2, w, h, size * 0.18); ctx.stroke();
+  ctx.fillStyle = col; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(text, 0, size * 0.04);
+  ctx.restore(); ctx.textBaseline = 'alphabetic';
+}
+function drawBG() { ctx.drawImage(BG, 0, 0, W, H); }
+// speaker icon (click it or press M); sound is on by default and starts with the first input
+function muteIcon(x, y, col) {
+  ctx.save(); ctx.fillStyle = col; ctx.strokeStyle = col; ctx.lineWidth = 2.5; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(x - 12, y - 5); ctx.lineTo(x - 6, y - 5); ctx.lineTo(x + 1, y - 11); ctx.lineTo(x + 1, y + 11); ctx.lineTo(x - 6, y + 5); ctx.lineTo(x - 12, y + 5); ctx.closePath(); ctx.fill();
+  ctx.beginPath();
+  if (muted) { ctx.moveTo(x + 6, y - 6); ctx.lineTo(x + 16, y + 6); ctx.moveTo(x + 16, y - 6); ctx.lineTo(x + 6, y + 6); }
+  else { ctx.arc(x + 3, y, 7, -0.8, 0.8); ctx.moveTo(x + 3 + 13 * Math.cos(-0.8), y + 13 * Math.sin(-0.8)); ctx.arc(x + 3, y, 13, -0.8, 0.8); }
+  ctx.stroke(); ctx.restore();
+  txt('M', x + 24, y + 5, 12, col, 'left', MONO, 'bold');
+  buttons.push({ x: x - 16, y: y - 16, w: 56, h: 32, fn: () => { audio(); setMute(!muted); } });
+}
+function topBar() {
+  ctx.fillStyle = 'rgba(10,11,14,0.7)'; ctx.fillRect(0, 0, W, 40);
+  txt('WRONG PILE', 24, 27, 18, '#f2e9d0', 'left', DISP);
+  txt('BAD BY DESIGN  ·  BROKEN ON PURPOSE: ' + cur.name.toUpperCase(), W / 2, 26, 14, '#ff8b8b', 'center', MONO, 'bold');
+  muteIcon(W - 60, 20, '#9aa0ad');
+}
+function panel(x, y, w, h, title) {
+  ctx.fillStyle = 'rgba(14,15,19,0.72)'; rr(x, y, w, h, 14); ctx.fill();
+  ctx.strokeStyle = 'rgba(242,233,208,0.12)'; ctx.lineWidth = 1; ctx.stroke();
+  if (title) txt(title, x + 16, y + 26, 12, '#8c93a3', 'left', MONO, 'bold');
+}
+// centred row of keycaps and labels with even spacing: [k] = keycap, ' ' = group gap, else text
+function controlBar(y) {
+  const items = [['k', '1'], ['k', '2'], ['k', '3'], ['k', '4'], ['t', 'or click a pile'], ['t', '·'], ['t', 'or drag the card'], ['g'], ['k', 'M'], ['t', 'mute'], ['g'], ['k', 'Esc'], ['t', 'title']];
+  const GAP = { k: 5, t: 10, g: 22 };
+  const wOf = it => { if (it[0] === 'g') return 0; if (it[0] === 'k') { ctx.font = 'bold 15px ' + MONO; return Math.max(28, ctx.measureText(it[1]).width + 16); } ctx.font = ' 14px ' + SANS; return ctx.measureText(it[1]).width; };
+  const gapAfter = (it, nx) => !nx ? 0 : nx[0] === 'g' || it[0] === 'g' ? GAP.g / 2 : it[0] === 'k' && nx[0] === 'k' ? GAP.k : GAP.t;
+  let total = 0; items.forEach((it, i) => { total += wOf(it) + gapAfter(it, items[i + 1]); });
+  let x = W / 2 - total / 2;
+  items.forEach((it, i) => {
+    if (it[0] === 'k') keycap(x, y, it[1]); else if (it[0] === 't') txt(it[1], x, y + 19, 14, '#aab0bd', 'left', SANS);
+    x += wOf(it) + gapAfter(it, items[i + 1]);
+  });
+}
+function drawPlay() {
+  const t = now();
+  ctx.save();
+  if (shake > 0.2) { ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake); shake *= 0.86; }
+  drawBG();
+  // piles
+  const silent = silentNow();
+  for (let i = 0; i < 4; i++) {
+    const n = Math.min(g.piles[i], 14);
+    for (let k = n; k > 0; k--) { ctx.fillStyle = k % 2 ? '#e9e0c8' : '#d6cba9'; rr(PX[i] - KW / 2, PY - KH / 2 + 4 + k * 1.6, KW, KH, 12); ctx.fill(); }
+    const hov = (!drag && pileAt(mouse.x, mouse.y) === i) || (drag && drag.moved && pileAt(g.cp.x, g.cp.y, 40) === i);
+    drawCard(KEYCARDS[i], PX[i], PY, KW, KH, { hi: hov ? '#f2e9d0' : null, lift: 4 });
+    keycap(PX[i] - 14, PY + KH / 2 + 22, String(i + 1), hov);
+  }
+  // left HUD
+  panel(28, 70, 210, 300, 'SUBJECT DATA');
+  const rows = cur.hud ? cur.hud(g) : defaultHud(g, cur);
+  rows.forEach((r, i) => { txt(r[0], 44, 118 + i * 62, 12, '#8c93a3', 'left', MONO, 'bold'); txt(r[1], 44, 146 + i * 62, 26, '#f2e9d0', 'left', MONO, 'bold'); });
+  if (cur.meter) { // hidden-goal meter
+    const mx = 44, my = 300, mw = 178;
+    ctx.fillStyle = '#23262f'; rr(mx, my, mw, 22, 6); ctx.fill();
+    ctx.fillStyle = '#8fc3ff'; rr(mx, my, mw * g.meter / 8, 22, 6); if (g.meter) ctx.fill();
+    txt('?', mx + mw / 2, my + 17, 15, '#0f1115', 'center', DISP);
+  }
+  if (cur.pips) { for (let i = 0; i < 8; i++) { ctx.fillStyle = i < g.streak ? (g.streak >= 7 ? '#ffd166' : '#3ccf7e') : '#2a2e38'; rr(44 + i * 22.5, 346, 18, 16, 4); ctx.fill(); } }
+  // right HUD: record strip
+  panel(1042, 70, 210, 300, 'RECORD');
+  const shown = g.trials.filter(x => !x.silent);
+  shown.forEach((x, i) => {
+    const cx = 1058 + (i % 9) * 20, cy = 106 + Math.floor(i / 9) * 20;
+    ctx.fillStyle = cur.style === 'meter' ? (x.ok ? '#8fc3ff' : '#4a505e') : (x.ok ? '#3ccf7e' : '#ff5a5f');
+    rr(cx, cy, 15, 15, 3); ctx.fill();
+  });
+  // bottom: goal and controls
+  ctx.fillStyle = 'rgba(10,11,14,0.65)'; ctx.fillRect(0, 642, W, 78);
+  txt(cur.goalShort || ('GOAL: ' + cur.goal), W / 2, 668, 16, '#f2e9d0', 'center', SANS, 'bold');
+  controlBar(682);
+  // deck
+  if (!silent) for (let k = 4; k >= 0; k--) drawCard(null, 1150 + k * 2, 560 - k * 2, 90, 126, { back: true, lift: 3, a: 0.9 });
+  // current card
+  if (g.card) {
+    const o = { r: g.cp.r, a: g.cp.a, lift: drag && drag.moved ? 16 : 6 };
+    if (cur.faceDown) {
+      const ft = g.flipped ? clamp((t - g.flipT) / 260, 0, 1) : 0;
+      o.sx = Math.cos(ft * Math.PI); o.back = ft < 0.5;
+      if (o.back) {
+        o.ear = 0;
+        const since = (t - (g.cardT0 || t)) / 1000;
+        const lv = cur.level ? cur.level(g) : 0;
+        if (lv >= 1 && since > 1.0 && since < 1.0 + 0.5 + 0.25 * lv) o.ear = Math.abs(Math.sin((since - 1.0) * (9 + 3 * lv))) * Math.min(1.6, 0.6 + 0.3 * lv);
+        if (lv >= 3) o.glint = 0.25 + 0.25 * Math.sin(t / 220);
+      }
+    }
+    if (g.poke && t - g.poke < 250) o.r = (o.r || 0) + Math.sin((t - g.poke) / 25) * 0.03;
+    drawCard(g.card, g.cp.x, g.cp.y, CW, CH, o);
+  }
+  if (g.fly) drawCard(g.fly.card, g.fly.cp.x, g.fly.cp.y, CW, CH, { r: g.fly.cp.r, s: g.fly.cp.s, back: !g.fly.cp.flipped });
+  // stamps + particles
+  for (let i = stamps.length - 1; i >= 0; i--) {
+    const s = stamps[i], a = (t - s.t0) / 900; if (a > 1) { stamps.splice(i, 1); continue; }
+    const sc = a < 0.12 ? 1.7 - a / 0.12 * 0.7 : 1;
+    stampBox(s.text, s.x, s.y, s.r, s.col, (s.size || 30) * sc, a > 0.6 ? 1 - (a - 0.6) / 0.4 : 1);
+  }
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i]; p.x += p.vx; p.y += p.vy; p.vy += 0.35; p.life -= 0.025;
+    if (p.life <= 0) { parts.splice(i, 1); continue; }
+    ctx.globalAlpha = p.life; ctx.fillStyle = p.c; ctx.fillRect(p.x, p.y, 6, 6); ctx.globalAlpha = 1;
+  }
+  drawDealer(150, 528, 1, g.card ? g.cp : mouse);
+  drawBubble(222, 470, 290, 21);
+  topBar();
+  // first-seconds coach line
+  if (g.trial === 0 && g.card && !g.busy) {
+    const a = 0.6 + 0.4 * Math.sin(t / 300);
+    ctx.globalAlpha = a; txt('↑  Put the card on a pile  ↑', CX, 372, 17, '#f2e9d0', 'center', SANS, 'bold'); ctx.globalAlpha = 1;
+  }
+  ctx.restore();
+  if (state === 'outro') {
+    const a = clamp((t - g.outroT) / 300, 0, 1);
+    ctx.fillStyle = 'rgba(8,9,12,' + 0.65 * a + ')'; ctx.fillRect(0, 0, W, H);
+    const sc = 1 + Math.max(0, 1 - (t - g.outroT) / 180) * 0.8;
+    stampBox(g.failed ? 'TEST FAILED' : 'TEST COMPLETE', W / 2, H / 2, -0.08, g.failed ? '#ff5a5f' : '#3ccf7e', 64 * sc, a);
+  }
+}
+function drawTitle() {
+  const t = now(), e = (t - titleT) / 1000;
+  drawBG();
+  ctx.fillStyle = 'rgba(8,9,12,0.45)'; ctx.fillRect(0, 0, W, H);
+  // fanned key cards
+  for (let i = 0; i < 4; i++) {
+    const a = clamp(e * 2.2 - i * 0.18, 0, 1);
+    drawCard(KEYCARDS[i], 700 + (i - 1.5) * 104, 318 + Math.sin(t / 900 + i) * 4 + (1 - eo3(a)) * 300, 90, 124, { r: (i - 1.5) * 0.09 + Math.sin(t / 1100 + i) * 0.02, a });
+  }
+  const ta = clamp(e * 1.6, 0, 1);
+  ctx.globalAlpha = ta;
+  ctx.font = '900 112px ' + DISP; ctx.textAlign = 'center';
+  ctx.fillStyle = '#9e2a2e'; ctx.fillText('WRONG PILE', 646, 166);
+  ctx.fillStyle = '#f2e9d0'; ctx.fillText('WRONG PILE', 640, 160);
+  ctx.globalAlpha = 1;
+  const sa = clamp(e * 1.6 - 0.9, 0, 1);
+  if (sa > 0) stampBox('BROKEN: ' + cur.name.toUpperCase(), 640, 222, -0.05, '#ff5a5f', 30 * (1 + (1 - sa) * 1.2), sa);
+  // the Dealer delivers the tagline
+  if (e > 0.9 && !DL.titleSaid) { DL.titleSaid = true; DL.text = cur.tagline || ''; DL.t0 = t; DL.until = Infinity; DL.mood = 'talk'; DL.moodUntil = t + 1600; }
+  drawDealer(330, 470, 1.05, mouse);
+  drawBubble(408, 430, 560, 26);
+  // one controls line
+  let x = 360; ['1', '2', '3', '4'].forEach(k => { x += keycap(x, 568, k) + 5; });
+  x += 8 + txt('sort onto a pile  ·  or click / drag  ·  touch works', x + 4, 587, 16, '#c9c2b0', 'left', SANS);
+  x += 22; x += keycap(x, 568, 'M') + 6; txt('mute', x, 587, 16, '#c9c2b0', 'left', SANS);
+  const pa = 0.75 + 0.25 * Math.sin(t / 320);
+  ctx.globalAlpha = pa; txt('PRESS SPACE', 640, 668, 44, '#ffffff', 'center', DISP); ctx.globalAlpha = 1;
+  txt('or click', 640, 696, 13, '#7d8494', 'center', MONO);
+  muteIcon(W - 60, 26, '#7d8494');
+}
+function drawQuestion() {
+  drawBG(); ctx.fillStyle = 'rgba(8,9,12,0.6)'; ctx.fillRect(0, 0, W, H); topBar();
+  const d = q.d, px = 230, py = 190, pw = 820, ph = 340;
+  ctx.fillStyle = 'rgba(0,0,0,0.4)'; rr(px + 6, py + 10, pw, ph, 16); ctx.fill();
+  ctx.fillStyle = '#f4eedf'; rr(px, py, pw, ph, 16); ctx.fill();
+  txt('ONE QUESTION BEFORE YOUR REPORT', px + 34, py + 44, 13, '#9e2a2e', 'left', MONO, 'bold');
+  wrap(d.text, px + 34, py + 86, pw - 68, 34, 27, '#22232a', SANS, 'bold');
+  if (d.type === 'slider') {
+    const f = (q.val - d.min) / (d.max - d.min);
+    ctx.fillStyle = '#d8cfb8'; rr(SL.x, SL.y - 5, SL.w, 10, 5); ctx.fill();
+    ctx.fillStyle = '#e5484d'; rr(SL.x, SL.y - 5, SL.w * f, 10, 5); ctx.fill();
+    ctx.fillStyle = '#22232a'; ctx.beginPath(); ctx.arc(SL.x + SL.w * f, SL.y, 15, 0, Math.PI * 2); ctx.fill();
+    txt(q.val + d.unit, SL.x + SL.w + 40, SL.y + 12, 34, '#22232a', 'left', MONO, 'bold');
+    txt('← → or drag, then ENTER', SL.x, SL.y + 50, 14, '#6b6658', 'left', MONO);
+    btn(px + pw - 214, py + ph - 70, 180, 46, 'CONFIRM', () => answer(q.val), true);
+  } else {
+    d.opts.forEach((o, i) => { const bw = 360, bx = px + 34 + (i % 2) * (bw + 30), by = py + 170 + Math.floor(i / 2) * 66; btn(bx, by, bw, 50, (i + 1) + '.  ' + o, () => answer(i)); });
+  }
+}
+function drawReport() {
+  drawBG(); ctx.fillStyle = 'rgba(8,9,12,0.55)'; ctx.fillRect(0, 0, W, H);
+  const sx = 70, sy = 18, sw = 1140, sh = 684;
+  ctx.fillStyle = 'rgba(0,0,0,0.45)'; rr(sx + 6, sy + 10, sw, sh, 14); ctx.fill();
+  ctx.fillStyle = '#f4eedf'; rr(sx, sy, sw, sh, 14); ctx.fill();
+  const L = sx + 40, R = sx + sw - 40;
+  txt('LAB REPORT', L, sy + 50, 34, '#22232a', 'left', DISP);
+  txt('EXPERIMENT ' + cur.num + ' / 06  ·  SUBJECT #' + String(SEED % 10000).padStart(4, '0') + '  ·  ' + g.trials.length + ' CARDS  ·  ' + (((g.endT || now()) - g.t0) / 1000).toFixed(0) + ' s', L, sy + 76, 13, '#6b6658', 'left', MONO, 'bold');
+  stampBox('BROKEN: ' + cur.name.toUpperCase(), R - 120, sy + 44, 0.08, '#c8333a', 15, 0.9);
+  // the big, comparable verdict tier, fitted between the header text and the BROKEN stamp
+  if (rep.tier) {
+    ctx.font = '900 15px ' + DISP; const bl = R - 120 - (ctx.measureText('BROKEN: ' + cur.name.toUpperCase()).width + 12) / 2 - 18;
+    const x0 = 585, cxT = (x0 + bl) / 2, aw = bl - x0;
+    ctx.font = '900 34px ' + DISP; const w34 = ctx.measureText(rep.tier).width + 34 * 0.8;
+    const ra = clamp((now() - (rep.shownT || (rep.shownT = now()))) / 260, 0, 1), tsz = Math.min(34, 34 * aw / w34);
+    txt('YOU ARE A', cxT, sy + 22, 11, '#9e2a2e', 'center', MONO, 'bold');
+    stampBox(rep.tier, cxT, sy + 54, -0.035, '#c8333a', tsz * (1 + (1 - ra) * 0.9), ra);
+  }
+  let y = sy + 108;
+  txt('WHAT WAS BROKEN', L, y, 12, '#9e2a2e', 'left', MONO, 'bold');
+  y = wrap(cur.broke, L + 170, y, sw - 250, 20, 15, '#22232a', SANS, 'bold');
+  // tiles
+  const tw = (R - L - 3 * 14) / 4; y += 6;
+  rep.tiles.forEach((tl, i) => {
+    const x = L + i * (tw + 14);
+    ctx.fillStyle = '#e9e1cc'; rr(x, y, tw, 86, 10); ctx.fill();
+    txt(tl[1], x + 16, y + 48, 32, i === 0 ? '#c8333a' : '#22232a', 'left', MONO, 'bold');
+    txt(tl[0], x + 16, y + 72, 11, '#6b6658', 'left', MONO, 'bold');
+  });
+  y += 108;
+  // chart: one bar per card, height = decision time, colour = result
+  txt('EVERY CARD  ·  bar height = decision time (s)  ·  colour = result' + (g.trials.some(t => t.by === 'game') ? '  ·  purple = the game sorted it, not you' : ''), L, y, 12, '#6b6658', 'left', MONO, 'bold');
+  const cy0 = y + 12, ch = 100, T = g.trials, n = Math.max(T.length, 1), bw = (R - L) / n;
+  ctx.fillStyle = '#ebe4d1'; ctx.fillRect(L, cy0, R - L, ch);
+  ctx.strokeStyle = 'rgba(0,0,0,0.08)'; for (let s = 1; s <= 3; s++) { const yy = cy0 + ch - ch * s / 4; ctx.beginPath(); ctx.moveTo(L, yy); ctx.lineTo(R, yy); ctx.stroke(); }
+  T.forEach((t, i) => {
+    const h = ch * clamp(t.rt / 4, 0.04, 1);
+    ctx.fillStyle = cur.style === 'meter' ? (t.ok ? '#4f8fe0' : '#a6a091') : (t.ok ? '#2fa36b' : '#e5484d');
+    if (t.by === 'game') ctx.fillStyle = '#7d6bd0';
+    ctx.fillRect(L + i * bw + 1, cy0 + ch - h, Math.max(1, bw - 2), h);
+  });
+  (rep.markers || []).forEach(m => {
+    if (m.i >= n) return; const xx = L + m.i * bw;
+    ctx.strokeStyle = '#22232a'; ctx.setLineDash([4, 3]); ctx.beginPath(); ctx.moveTo(xx, cy0 - 2); ctx.lineTo(xx, cy0 + ch); ctx.stroke(); ctx.setLineDash([]);
+    txt(m.l, xx + 3, cy0 + ch + 13, 10, '#22232a', 'left', MONO, 'bold');
+  });
+  txt('4s', L - 6, cy0 + 9, 10, '#6b6658', 'right', MONO);
+  y = cy0 + ch + 38;
+  txt('WHAT YOUR MIND DID', L, y, 12, '#9e2a2e', 'left', MONO, 'bold');
+  y = wrap(rep.mind, L + 170, y, sw - 250, 21, 15, '#22232a', SANS) + 8;
+  txt('THE SCIENCE', L, y, 12, '#9e2a2e', 'left', MONO, 'bold');
+  y = wrap('Q: ' + cur.mind + '  ' + cur.science, L + 170, y, sw - 250, 20, 14, '#3a3a42', SANS) + 8;
+  txt('GOOD DESIGN FIX', L, y, 12, '#2a7a4f', 'left', MONO, 'bold');
+  y = wrap(cur.fix, L + 170, y, sw - 250, 20, 14, '#22232a', SANS, 'bold');
+  const by = sy + sh - 62;
+  // one quotable verdict line: room above the buttons if the copy left it, otherwise beside them
+  if (rep.verdict) {
+    const [vk, vv, vs] = rep.verdict, roomy = y + 2 <= by - 62;
+    const vx = roomy ? L : L + 730, vy = roomy ? by - 64 : by, vw = R - vx, vh = 48;
+    ctx.fillStyle = '#22232a'; rr(vx, vy, vw, vh, 10); ctx.fill();
+    if (roomy) {
+      const kw = txt(vk + ':', vx + 18, vy + 31, 15, '#aab0bd', 'left', MONO, 'bold');
+      txt(vv, vx + 30 + kw, vy + 34, 26, '#ffd166', 'left', DISP);
+      txt(vs, vx + vw - 18, vy + 30, 14, '#f2e9d0', 'right', MONO, 'bold');
+    } else {
+      txt(vk, vx + 14, vy + 18, 11, '#aab0bd', 'left', MONO, 'bold');
+      txt(vv, vx + 14, vy + 41, 19, '#ffd166', 'left', DISP);
+    }
+  }
+  btn(L, by, 210, 44, '[R] RUN AGAIN', () => startRun(cur.key), true);
+  btn(L + 226, by, 300, 44, '[O] OTHER BROKEN TESTS', () => { state = 'menu'; });
+  if (rep.tier) txt('Compare with the person next to you.', R, by + 28, 15, '#9e2a2e', 'right', SANS, 'bold');
+  btn(L + 542, by, 170, 44, '[T] TITLE', () => { state = 'title'; titleT = now(); DL.titleSaid = false; dealerQuiet(); });
+}
+function drawLies() {
+  const t = now(), e = t - lies.t0, at = liesAt(e);
+  if (!at) { endLies(); drawReport(); return; }
+  drawBG(); ctx.fillStyle = 'rgba(8,9,12,0.72)'; ctx.fillRect(0, 0, W, H);
+  txt('REPLAY THE LIES', 640, 86, 46, '#f2e9d0', 'center', DISP);
+  txt('your run, card by card  ·  SPACE to skip', 640, 114, 14, '#8c93a3', 'center', MONO, 'bold');
+  const T = g.trials, n = T.length, per = 22, tw = 40, th = 56, gx = 46;
+  const rows = Math.ceil(n / per), x0 = 640 - (Math.min(n, per) * gx - (gx - tw)) / 2;
+  const pos = i => ({ x: x0 + (i % per) * gx + tw / 2, y: 430 + Math.floor(i / per) * 80 - (rows - 1) * 30 });
+  for (let i = 0; i < Math.min(at.shown, n); i++) {
+    const p = pos(i), tr = T[i];
+    drawCard(tr.card, p.x, p.y, tw, th, { hi: tr.by === 'game' ? '#7d6bd0' : tr.ok ? '#3ccf7e' : '#ff5a5f', lift: 3 });
+  }
+  if (at.shown > (lies.ticks || 0)) { lies.ticks = at.shown; tone(900 + 6 * at.shown, 0.03, 'square', 0.025); }
+  // markers for every lie already passed
+  lies.all.forEach(l => {
+    if (l.i >= at.shown) return; const p = pos(l.i);
+    ctx.fillStyle = '#ff3b3f'; ctx.beginPath(); ctx.moveTo(p.x, p.y - th / 2 - 6); ctx.lineTo(p.x - 8, p.y - th / 2 - 20); ctx.lineTo(p.x + 8, p.y - th / 2 - 20); ctx.fill();
+  });
+  if (at.stamp) {
+    const l = at.stamp, se = at.stampE, key = l.i + ':' + l.big;
+    if (!lies.fired.has(key)) { lies.fired.add(key); SFX.slam(); shake = 14; say(pick(['Ha!', 'Hehe.', 'Gotcha.', 'Ha ha!']), 'laugh', 3, 900); }
+    const p = pos(l.i);
+    ctx.strokeStyle = '#ff3b3f'; ctx.lineWidth = 4; rr(p.x - tw / 2 - 5, p.y - th / 2 - 5, tw + 10, th + 10, 8); ctx.stroke();
+    const sc = se < 110 ? 2.2 - se / 110 * 1.2 : 1, a = se < 60 ? se / 60 : se > 900 ? 1 - (se - 900) / 150 : 1;
+    ctx.save(); if (shake > 0.2) { ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake); shake *= 0.85; }
+    const sz = Math.min(54, 1000 / (l.big.length * 0.62));
+    stampBox(l.big, 640, 225, -0.05, '#ff3b3f', sz * sc, a);
+    ctx.globalAlpha = a; txt(l.sub, 640, 292, 24, '#f2e9d0', 'center', SANS, 'bold'); ctx.globalAlpha = 1;
+    ctx.restore();
+  }
+  if (at.end) {
+    if (!lies.fired.has('end')) { lies.fired.add('end'); say(lies.more ? 'And ' + lies.more + ' more. Every word a lie.' : 'Every word of it.', 'laugh', 5, 1700); }
+    const nl = lies.all.filter(l => l.big !== 'NO LIES NEEDED' && l.big !== 'FOUND IT HERE' && l.big !== 'YOU CRACKED IT HERE').length;
+    txt(nl + (nl === 1 ? ' LIE' : ' LIES') + ' IN ' + n + ' CARDS', 640, 240, 48, '#ff5a5f', 'center', DISP);
+  }
+  drawDealer(120, 610, 0.8, at.stamp ? pos(at.stamp.i) : mouse);
+  drawBubble(184, 590, 420, 22);
+}
+function drawMenu() {
+  drawBG(); ctx.fillStyle = 'rgba(8,9,12,0.7)'; ctx.fillRect(0, 0, W, H);
+  txt('SIX TESTS, SIX BROKEN PRINCIPLES', 640, 70, 34, '#f2e9d0', 'center', DISP);
+  txt('Each one breaks a different rule of good design, and measures what your mind does about it. Press 1-6.', 640, 102, 15, '#aab0bd', 'center', SANS);
+  ORDER.forEach((k, i) => {
+    const v = V[k], tw = 370, th = 240, x = 640 - 1.5 * tw - 20 + (i % 3) * (tw + 20), y = 130 + Math.floor(i / 3) * (th + 20);
+    const hov = mouse.x > x && mouse.x < x + tw && mouse.y > y && mouse.y < y + th;
+    ctx.fillStyle = hov ? '#f7f1e1' : '#ece4cf'; rr(x, y, tw, th, 14); ctx.fill();
+    if (k === JAM) { ctx.strokeStyle = '#e5484d'; ctx.lineWidth = 4; rr(x, y, tw, th, 14); ctx.stroke(); txt('JAM ENTRY', x + tw - 20, y + th - 22, 13, '#e5484d', 'right', MONO, 'bold'); }
+    txt(v.num, x + 20, y + 44, 30, '#c8333a', 'left', DISP);
+    txt(v.name.toUpperCase(), x + 72, y + 42, 22, '#22232a', 'left', DISP);
+    let yy = wrap('Broken: ' + v.how, x + 20, y + 76, tw - 40, 20, 14, '#3a3a42', SANS, 'bold');
+    yy = wrap('Mind question: ' + v.mind, x + 20, yy + 6, tw - 40, 20, 14, '#6b6658', SANS);
+    if (LAST[k]) wrap('Your last run: ' + LAST[k], x + 20, yy + 8, tw - 80, 20, 14, '#2a7a4f', SANS, 'bold');
+    keycap(x + 20, y + th - 44, String(i + 1));
+    buttons.push({ x, y, w: tw, h: th, fn: () => startRun(k) });
+  });
+  txt('Esc: title', 640, 700, 13, '#7d8494', 'center', MONO);
+}
+function frame() {
+  tick(); musicTick();
+  if (state === 'play' && g && cur.update) cur.update(g);
+  buttons = [];
+  ctx.setTransform(cv.width / W, 0, 0, cv.height / H, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  if (state === 'title') drawTitle();
+  else if (state === 'play' || state === 'outro') drawPlay();
+  else if (state === 'question') drawQuestion();
+  else if (state === 'report') drawReport();
+  else if (state === 'lies') drawLies();
+  else if (state === 'menu') drawMenu();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+/* read-only hook for the automated play test in proof/ */
+window.__WP = {
+  get state() { return state; }, get g() { return g; }, get variant() { return cur.key; }, get rep() { return rep; },
+  pileFor, dimOf, rule() { return cur.rule ? cur.rule(g) : null; },
+  get say() { return now() < DL.until ? DL.text : ''; }, get sayAge() { return now() - DL.t0; },
+  get lies() { if (!lies) return null; const a = liesAt(now() - lies.t0); return a && { shown: a.shown, stamp: !!a.stamp, stampE: a.stampE || 0, end: !!a.end }; }
+};
+</script>
+</body>
+</html>
